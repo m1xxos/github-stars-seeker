@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import matter from 'gray-matter';
 import YAML from 'yaml';
 
@@ -155,9 +156,15 @@ export async function writeNote(repo, input, existingNote) {
   const yaml = YAML.stringify(data, { lineWidth: 0 });
   const content = `---\n${yaml}---\n${body.replace(/^\n+/, '') ? `\n${body.replace(/^\n+/, '')}` : ''}`;
 
-  const tmp = `${filePath}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, content, 'utf8');
-  await fs.rename(tmp, filePath);
+  // uuid в имени: два параллельных сохранения затирали бы общий tmp
+  const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await fs.writeFile(tmp, content, 'utf8');
+    await fs.rename(tmp, filePath);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
 
   return { file: path.basename(filePath) };
 }

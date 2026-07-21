@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { fetchStarred, resolveRepoUrl, tokenSource } from './github.js';
 import { assertVaultExists, scanVault, writeNote, deleteNote, normalizeLink } from './vault.js';
-import { readState, writeState } from './state.js';
+import { readState, updateState } from './state.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 8787);
@@ -19,17 +19,27 @@ function fail(res, err) {
   res.status(500).json({ error: err.message ?? String(err) });
 }
 
+// Выгрузка 700+ звёзд идёт ~15 секунд; параллельные запросы (React в dev дёргает
+// загрузку дважды) должны делить один запрос, а не тянуть всё по второму разу
+let inFlightFetch = null;
+
 async function loadRepos({ refresh }) {
   const state = await readState();
-  let cache = state.starsCache;
 
-  if (refresh || !cache?.repos?.length) {
-    const repos = await fetchStarred();
-    cache = { fetchedAt: new Date().toISOString(), repos };
-    await writeState({ ...state, starsCache: cache });
+  if (!refresh && state.starsCache?.repos?.length) {
+    return { cache: state.starsCache, skipped: new Set(state.skipped) };
   }
 
-  return { cache, skipped: new Set(state.skipped) };
+  inFlightFetch ??= (async () => {
+    const repos = await fetchStarred();
+    const cache = { fetchedAt: new Date().toISOString(), repos };
+    await updateState((s) => ({ ...s, starsCache: cache }));
+    return cache;
+  })().finally(() => {
+    inFlightFetch = null;
+  });
+
+  return { cache: await inFlightFetch, skipped: new Set(state.skipped) };
 }
 
 /** Мержит звёзды с содержимым vault — статус считается на каждом запросе,
@@ -70,8 +80,7 @@ async function indexVault(cacheRepos, { resolve = true } = {}) {
   const starLinks = new Set(cacheRepos.map((r) => normalizeLink(r.html_url)));
   const unmatched = notes.filter((n) => n.link && !starLinks.has(normalizeLink(n.link)));
 
-  const state = await readState();
-  const renames = { ...(state.renames ?? {}) };
+  const renames = { ...(await readState()).renames };
   let changed = false;
 
   for (const note of unmatched) {
@@ -88,7 +97,7 @@ async function indexVault(cacheRepos, { resolve = true } = {}) {
     }
   }
 
-  if (changed) await writeState({ ...state, renames });
+  if (changed) await updateState((s) => ({ ...s, renames: { ...s.renames, ...renames } }));
 
   // Настоящие сироты: не нашлись даже после разрешения переименований
   const orphans = unmatched.filter((n) => {
@@ -152,9 +161,11 @@ app.post('/api/notes', async (req, res) => {
     );
 
     // сохранение снимает пометку «скрыт»
-    if (state.skipped.includes(full_name)) {
-      await writeState({ ...state, skipped: state.skipped.filter((n) => n !== full_name) });
-    }
+    await updateState((s) =>
+      s.skipped.includes(full_name)
+        ? { ...s, skipped: s.skipped.filter((n) => n !== full_name) }
+        : null,
+    );
 
     res.json({ ok: true, ...written, tags: (await scanVault()).tags });
   } catch (err) {
@@ -179,12 +190,13 @@ app.delete('/api/notes', async (req, res) => {
 app.post('/api/skip', async (req, res) => {
   try {
     const { full_name, skipped } = req.body ?? {};
-    const state = await readState();
-    const set = new Set(state.skipped);
-    if (skipped) set.add(full_name);
-    else set.delete(full_name);
-    await writeState({ ...state, skipped: [...set] });
-    res.json({ ok: true, skipped: [...set] });
+    const updated = await updateState((s) => {
+      const set = new Set(s.skipped);
+      if (skipped) set.add(full_name);
+      else set.delete(full_name);
+      return { ...s, skipped: [...set] };
+    });
+    res.json({ ok: true, skipped: updated.skipped });
   } catch (err) {
     fail(res, err);
   }
