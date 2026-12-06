@@ -137,7 +137,8 @@ export async function writeNote(repo, input, existingNote) {
   if (raw !== null) {
     const parsed = matter(raw);
     body = parsed.content;
-    previousAdded = parsed.data?.added ? String(parsed.data.added) : '';
+    const added = parsed.data?.added;
+    previousAdded = added instanceof Date ? dateOnly(added) : String(added || '');
   }
 
   const data = {
