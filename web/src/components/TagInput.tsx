@@ -8,23 +8,25 @@ interface Suggestion {
 }
 
 interface Props {
+  id: string;
   value: string[];
-  onChange: (tags: string[]) => void;
+  query: string;
+  onChange: (tags: string[], query: string) => void;
   vaultTags: TagCount[];
   topics: string[];
 }
 
-const normalize = (raw: string) => raw.trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '-');
+export const normalizeTag = (raw: string) => raw.trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '-');
 
-export function TagInput({ value, onChange, vaultTags, topics }: Props) {
-  const [query, setQuery] = useState('');
+export function TagInput({ id, value, query, onChange, vaultTags, topics }: Props) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
   const suggestions = useMemo<Suggestion[]>(() => {
-    const q = normalize(query);
+    if (!open) return [];
+    const q = normalizeTag(query);
     const chosen = new Set(value.map((t) => t.toLowerCase()));
     const out: Suggestion[] = [];
     const seen = new Set<string>();
@@ -37,7 +39,7 @@ export function TagInput({ value, onChange, vaultTags, topics }: Props) {
     }
     // Топики репозитория идут после тегов vault — они лишь подсказка
     for (const raw of topics) {
-      const tag = normalize(raw);
+      const tag = normalizeTag(raw);
       if (!tag || chosen.has(tag) || seen.has(tag) || (q && !tag.includes(q))) continue;
       out.push({ tag, count: 0, source: 'topic' });
       seen.add(tag);
@@ -59,64 +61,58 @@ export function TagInput({ value, onChange, vaultTags, topics }: Props) {
       else limited.unshift(fresh);
     }
     return limited;
-  }, [query, value, vaultTags, topics]);
+  }, [open, query, value, vaultTags, topics]);
 
-  useEffect(() => setActive(0), [query]);
+  const selected = Math.min(active, suggestions.length - 1);
+  const expanded = open && suggestions.length > 0;
+  const listId = `${id}-suggestions`;
 
   useEffect(() => {
-    listRef.current?.children[active]?.scrollIntoView({ block: 'nearest' });
-  }, [active]);
+    const list = listRef.current;
+    const item = list?.children[selected] as HTMLElement | undefined;
+    if (!list || !item) return;
+    if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop;
+    const bottom = item.offsetTop + item.offsetHeight;
+    if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }, [selected]);
 
-  /** exact=true — тег взят из подсказки, его регистр сохраняем как есть
-   *  (в vault встречаются теги вроде `Homelab`, нельзя плодить дубль в нижнем регистре) */
   const add = (raw: string, exact = false) => {
-    const tag = exact ? raw : normalize(raw);
-    if (!tag || value.some((t) => t.toLowerCase() === tag.toLowerCase())) {
-      setQuery('');
-      return;
-    }
-    onChange([...value, tag]);
-    setQuery('');
+    const normalized = normalizeTag(raw);
+    const tag = exact ? raw : vaultTags.find((entry) => entry.tag.toLowerCase() === normalized)?.tag ?? normalized;
+    const exists = value.some((entry) => entry.toLowerCase() === tag.toLowerCase());
+    onChange(tag && !exists ? [...value, tag] : value, '');
     setActive(0);
   };
 
-  const remove = (tag: string) => onChange(value.filter((t) => t !== tag));
+  const remove = (tag: string) => {
+    onChange(value.filter((entry) => entry !== tag), query);
+    inputRef.current?.focus();
+  };
 
-  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
+  const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
       setOpen(true);
-      const delta = e.key === 'ArrowDown' ? 1 : -1;
-      setActive((i) => (suggestions.length ? (i + delta + suggestions.length) % suggestions.length : 0));
-      return;
-    }
-    if (e.key === 'Enter' || e.key === 'Tab') {
-      const picked = open && suggestions[active];
-      if (picked) {
-        e.preventDefault();
-        add(picked.tag, picked.source !== 'new');
-      } else if (e.key === 'Enter' && query.trim()) {
-        e.preventDefault();
-        add(query);
-      }
-      return;
-    }
-    if (e.key === ',' || (e.key === ' ' && query.trim())) {
-      e.preventDefault();
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      setActive(suggestions.length ? (selected + delta + suggestions.length) % suggestions.length : 0);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const picked = suggestions[selected];
+      if (picked) add(picked.tag, picked.source !== 'new');
+      else if (query.trim()) add(query);
+    } else if (event.key === ',' || (event.key === ' ' && query.trim())) {
+      event.preventDefault();
       add(query);
-      return;
-    }
-    if (e.key === 'Escape') {
+    } else if (event.key === 'Escape' && expanded) {
+      event.stopPropagation();
       setOpen(false);
-      return;
-    }
-    if (e.key === 'Backspace' && !query && value.length) {
+    } else if (event.key === 'Backspace' && !query && value.length) {
+      event.preventDefault();
       remove(value[value.length - 1]);
     }
   };
-
-  const chosenLower = new Set(value.map((t) => t.toLowerCase()));
-  const quick = vaultTags.filter((t) => !chosenLower.has(t.tag.toLowerCase())).slice(0, 8);
 
   return (
     <div className="tag-input">
@@ -131,28 +127,38 @@ export function TagInput({ value, onChange, vaultTags, topics }: Props) {
         ))}
         <input
           ref={inputRef}
+          id={id}
+          data-tags
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={expanded}
+          aria-controls={expanded ? listId : undefined}
+          aria-activedescendant={expanded ? `${listId}-${selected}` : undefined}
+          autoComplete="off"
           value={query}
-          placeholder={value.length ? '' : 'тег и Enter…'}
+          placeholder={value.length ? '' : 'Добавить тег…'}
           onChange={(e) => {
-            setQuery(e.target.value);
+            onChange(value, e.target.value);
+            setActive(0);
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
-          onBlur={() => window.setTimeout(() => setOpen(false), 120)}
+          onBlur={() => setOpen(false)}
           onKeyDown={onKeyDown}
         />
       </div>
 
-      {open && suggestions.length > 0 && (
-        <ul className="suggestions" ref={listRef}>
+      {expanded && (
+        <ul className="suggestions" id={listId} role="listbox" aria-label="Подсказки тегов" ref={listRef}>
           {suggestions.map((s, i) => (
             <li
               key={`${s.source}:${s.tag}`}
-              className={i === active ? 'active' : ''}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                add(s.tag, s.source !== 'new');
-              }}
+              id={`${listId}-${i}`}
+              role="option"
+              aria-selected={i === selected}
+              className={i === selected ? 'active' : ''}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => add(s.tag, s.source !== 'new')}
               onMouseEnter={() => setActive(i)}
             >
               <span className="s-tag">
@@ -165,16 +171,6 @@ export function TagInput({ value, onChange, vaultTags, topics }: Props) {
             </li>
           ))}
         </ul>
-      )}
-
-      {quick.length > 0 && (
-        <div className="quick-tags">
-          {quick.map((t) => (
-            <button type="button" key={t.tag} onClick={() => add(t.tag, true)}>
-              {t.tag}
-            </button>
-          ))}
-        </div>
       )}
     </div>
   );

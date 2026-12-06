@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
+import { RepoCard, type Draft, type SavePayload } from './components/RepoCard';
 import type { Repo, ReposResponse, Status, TagCount } from './types';
-import { RepoList } from './components/RepoList';
-import { RepoDetail } from './components/RepoDetail';
 
 type Filter = Status | 'all';
 type Sort = 'starred' | 'name' | 'stars';
+type Action = 'save' | 'hide' | 'restore' | 'delete';
+type ActionResult = { changes: Partial<Repo>; tags?: TagCount[] };
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: 'todo', label: 'Не разобрано' },
@@ -14,51 +15,70 @@ const FILTERS: { key: Filter; label: string }[] = [
   { key: 'all', label: 'Все' },
 ];
 
+const SHORTCUTS = [
+  ['j / k', 'Следующий / предыдущий проект'],
+  ['gg / G', 'Первый / последний проект'],
+  ['i / t', 'Фокус на заметке / тегах'],
+  ['o / w', 'Открыть GitHub / сайт'],
+  ['/', 'Поиск'],
+  ['⌘↵ / Ctrl+Enter', 'Сохранить заметку'],
+  ['Esc', 'Закрыть подсказки или вернуться к карточке'],
+  ['Tab / Shift+Tab', 'Перейти к следующему / предыдущему элементу'],
+  ['?', 'Справка по клавишам'],
+];
+
+const EMPTY_REPOS: Repo[] = [];
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function matchesRepo(repo: Repo, filter: Filter, query: string) {
+  const term = query.trim().toLowerCase();
+  return (filter === 'all' || repo.status === filter) &&
+    (!term || [repo.full_name, repo.about, repo.language, repo.note?.description, ...(repo.note?.tags ?? [])]
+      .some((value) => value?.toLowerCase().includes(term)));
+}
+
 export default function App() {
   const [data, setData] = useState<ReposResponse | null>(null);
-  const [tags, setTags] = useState<TagCount[]>([]);
-  const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [operation, setOperation] = useState<{ name: string; type: Action } | null>(null);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [filter, setFilter] = useState<Filter>('todo');
   const [sort, setSort] = useState<Sort>('starred');
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string | null>(null);
+  const [active, setActive] = useState<string | null>(null);
 
-  const load = async (refresh = false) => {
+  const feed = useRef<HTMLElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const help = useRef<HTMLDialogElement>(null);
+  const activeName = useRef<string | null>(null);
+  const lock = useRef(false);
+  const visibleRef = useRef<Repo[]>(EMPTY_REPOS);
+  const pendingMove = useRef<{ name: string | null; focus: boolean } | null>(null);
+  const lastView = useRef({ filter, sort, query });
+  const lastG = useRef<number | null>(null);
+
+  const load = useCallback(async (refresh = false) => {
+    if (lock.current) return;
+    lock.current = true;
     setLoading(true);
-    setError('');
+    setLoadError('');
     try {
-      const res = await api.repos(refresh);
-      setData(res);
-      setTags(res.tags);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setData(await api.repos(refresh));
+    } catch (error) {
+      setLoadError(errorMessage(error));
     } finally {
+      lock.current = false;
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    void load();
   }, []);
 
-  const repos = data?.repos ?? [];
+  useEffect(() => { void load(); }, [load]);
 
+  const repos = data?.repos ?? EMPTY_REPOS;
   const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = repos.filter((r) => {
-      if (filter !== 'all' && r.status !== filter) return false;
-      if (!q) return true;
-      return (
-        r.full_name.toLowerCase().includes(q) ||
-        r.about.toLowerCase().includes(q) ||
-        r.language.toLowerCase().includes(q) ||
-        (r.note?.description ?? '').toLowerCase().includes(q) ||
-        (r.note?.tags ?? []).some((t) => t.includes(q))
-      );
-    });
-
+    const list = repos.filter((repo) => matchesRepo(repo, filter, query));
     return list.sort((a, b) => {
       if (sort === 'name') return a.full_name.localeCompare(b.full_name);
       if (sort === 'stars') return b.stars - a.stars;
@@ -66,189 +86,303 @@ export default function App() {
     });
   }, [repos, filter, query, sort]);
 
-  // Держим выбранным что-то из видимого списка
-  useEffect(() => {
-    if (!visible.length) {
-      setSelected(null);
+  const select = useCallback((name: string | null) => {
+    if (activeName.current === name) return;
+    activeName.current = name;
+    setActive(name);
+  }, []);
+
+  const getSlide = useCallback((name: string | null) => {
+    if (!name) return null;
+    return feed.current?.querySelector<HTMLElement>(`[data-repo="${CSS.escape(name)}"]`) ?? null;
+  }, []);
+
+  const goTo = useCallback((name: string | null, focus: boolean) => {
+    const container = feed.current;
+    const slide = getSlide(name);
+    select(slide ? name : null);
+    if (!container) return;
+    if (!slide) {
+      container.scrollTop = 0;
+      if (focus) container.focus({ preventScroll: true });
       return;
     }
-    if (!selected || !visible.some((r) => r.full_name === selected)) {
-      setSelected(visible[0].full_name);
+    const offset = slide.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    container.scrollTop += offset;
+    if (focus) slide.querySelector<HTMLElement>('.repo-card')?.focus({ preventScroll: true });
+  }, [getSlide, select]);
+
+  useLayoutEffect(() => {
+    visibleRef.current = visible;
+    const previous = lastView.current;
+    const changedView = filter !== previous.filter || sort !== previous.sort || query !== previous.query;
+    lastView.current = { filter, sort, query };
+    const move = pendingMove.current;
+    pendingMove.current = null;
+
+    if (move?.name && visible.some((repo) => repo.full_name === move.name)) {
+      goTo(move.name, move.focus);
+    } else if (changedView || !visible.some((repo) => repo.full_name === activeName.current)) {
+      goTo(visible[0]?.full_name ?? null, move?.focus ?? false);
     }
-  }, [visible, selected]);
+  }, [visible, filter, sort, query, goTo]);
 
-  const current = repos.find((r) => r.full_name === selected) ?? null;
-
-  /** После действия переходим к следующему в текущем списке — главный сценарий
-   *  это разбирать пачками, не возвращаясь мышкой к списку. */
-  const advance = (fullName: string) => {
-    const i = visible.findIndex((r) => r.full_name === fullName);
-    const next = visible[i + 1] ?? visible[i - 1] ?? null;
-    setSelected(next ? next.full_name : null);
+  const trackScroll = () => {
+    const container = feed.current;
+    if (!container || !visible.length) return;
+    const bounds = container.getBoundingClientRect();
+    const middle = bounds.top + bounds.height / 2;
+    let low = 0;
+    let high = visible.length - 1;
+    while (low < high) {
+      const index = Math.floor((low + high) / 2);
+      if (container.children[index].getBoundingClientRect().bottom <= middle) low = index + 1;
+      else high = index;
+    }
+    select(visible[low].full_name);
   };
 
-  const patch = (fullName: string, changes: Partial<Repo>) => {
-    setData((prev) =>
-      prev
-        ? { ...prev, repos: prev.repos.map((r) => (r.full_name === fullName ? { ...r, ...changes } : r)) }
-        : prev,
-    );
-  };
+  const updateDraft = useCallback((name: string, value: Draft) => {
+    setDrafts((previous) => ({ ...previous, [name]: value }));
+  }, []);
 
-  const handleSave = async (payload: { description: string; tags: string[]; homepage: string }) => {
-    if (!current) return;
-    const target = current.full_name;
-    setBusy(true);
-    setError('');
+  const runAction = useCallback(async (
+    repo: Repo, type: Action, request: () => Promise<ActionResult>, submittedDraft?: Draft,
+  ) => {
+    if (lock.current) return;
+    const name = repo.full_name;
+    lock.current = true;
+    setOperation({ name, type });
+    setErrors((previous) => ({ ...previous, [name]: '' }));
     try {
-      const res = await api.saveNote({ ...payload, full_name: target, about: current.about });
-      setTags(res.tags);
-      patch(target, {
-        status: 'done',
-        note: {
-          file: res.file,
-          description: payload.description,
-          tags: payload.tags,
-          about: current.about,
-          homepage: payload.homepage,
-          added: '',
-        },
+      const result = await request();
+      const list = visibleRef.current;
+      const index = list.findIndex((item) => item.full_name === name);
+      const view = lastView.current;
+      const removed = index >= 0 && !matchesRepo({ ...list[index], ...result.changes }, view.filter, view.query);
+      if (activeName.current === name && index >= 0 && (type === 'save' || removed)) {
+        const next = list[index + 1] ?? list[index - 1];
+        const focused = document.activeElement;
+        pendingMove.current = {
+          name: next?.full_name ?? null,
+          focus: focused === document.body || Boolean(getSlide(name)?.contains(focused)),
+        };
+      }
+      setData((previous) => previous && {
+        ...previous,
+        tags: result.tags ?? previous.tags,
+        repos: previous.repos.map((item) => item.full_name === name ? { ...item, ...result.changes } : item),
       });
-      if (filter === 'todo' || filter === 'skipped') advance(target);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (type === 'save' || type === 'delete') {
+        setDrafts((previous) => {
+          if (previous[name] !== submittedDraft) return previous;
+          const remaining = { ...previous };
+          delete remaining[name];
+          return remaining;
+        });
+      }
+    } catch (error) {
+      setErrors((previous) => ({ ...previous, [name]: errorMessage(error) }));
     } finally {
-      setBusy(false);
+      lock.current = false;
+      setOperation(null);
     }
-  };
+  }, [getSlide]);
 
-  const handleSkip = async (skipped: boolean) => {
-    if (!current) return;
-    const target = current.full_name;
-    setBusy(true);
-    try {
-      await api.skip(target, skipped);
-      patch(target, { status: skipped ? 'skipped' : 'todo' });
-      if ((filter === 'todo' && skipped) || (filter === 'skipped' && !skipped)) advance(target);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const save = useCallback((repo: Repo, payload: SavePayload, draft?: Draft) => {
+    void runAction(repo, 'save', async () => {
+      const { file, tags } = await api.saveNote({ ...payload, full_name: repo.full_name, about: repo.about });
+      return {
+        tags,
+        changes: { status: 'done', note: { ...payload, file, about: repo.about, added: repo.note?.added ?? '' } },
+      };
+    }, draft);
+  }, [runAction]);
 
-  const handleDelete = async () => {
-    if (!current || !window.confirm(`Удалить заметку ${current.note?.file}?`)) return;
-    const target = current.full_name;
-    setBusy(true);
-    try {
-      const res = await api.deleteNote(target);
-      setTags(res.tags);
-      patch(target, { status: 'todo', note: null });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const skip = useCallback((repo: Repo, skipped: boolean) => {
+    void runAction(repo, skipped ? 'hide' : 'restore', async () => {
+      await api.skip(repo.full_name, skipped);
+      return { changes: { status: skipped ? 'skipped' : 'todo' } };
+    });
+  }, [runAction]);
 
-  const done = repos.filter((r) => r.status === 'done').length;
-  const skipped = repos.filter((r) => r.status === 'skipped').length;
-  const total = repos.length;
-  const percent = total ? Math.round(((done + skipped) / total) * 100) : 0;
+  const deleteNote = useCallback((repo: Repo, draft?: Draft) => {
+    if (lock.current || !repo.note || !window.confirm(`Удалить заметку ${repo.note.file}?`)) return;
+    void runAction(repo, 'delete', async () => {
+      const { tags } = await api.deleteNote(repo.full_name);
+      return { tags, changes: { status: 'todo', note: null } };
+    }, draft);
+  }, [runAction]);
 
-  const counts: Record<Filter, number> = {
-    todo: total - done - skipped,
-    done,
-    skipped,
-    all: total,
-  };
+  const moveBy = useCallback((delta: number) => {
+    const list = visibleRef.current;
+    const current = list.findIndex((repo) => repo.full_name === activeName.current);
+    const index = Math.max(0, Math.min(list.length - 1, current + delta));
+    goTo(list[index]?.full_name ?? null, true);
+  }, [goTo]);
+
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || help.current?.open || event.altKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const targetSlide = target?.closest<HTMLElement>('[data-repo]');
+      const currentSlide = getSlide(activeName.current);
+
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        if (target?.closest('.topbar')) return;
+        event.preventDefault();
+        if (!event.repeat) (targetSlide ?? currentSlide)?.querySelector('form')?.requestSubmit();
+        return;
+      }
+      if (event.ctrlKey || event.metaKey) return;
+      if (event.key === 'Escape') {
+        lastG.current = null;
+        const slide = targetSlide ?? currentSlide;
+        if (slide) {
+          event.preventDefault();
+          if (targetSlide && slide !== currentSlide) goTo(slide.dataset.repo ?? null, true);
+          else slide.querySelector<HTMLElement>('.repo-card')?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+
+      const code = event.code;
+      if (code !== 'KeyG' || event.shiftKey) lastG.current = null;
+      if (code === 'Slash' || event.key === '?') {
+        event.preventDefault();
+        if (event.shiftKey || event.key === '?') help.current?.showModal();
+        else search.current?.focus();
+        return;
+      }
+      if (event.shiftKey && code !== 'KeyG') return;
+      switch (code) {
+        case 'KeyJ':
+        case 'KeyK':
+          event.preventDefault();
+          moveBy(code === 'KeyJ' ? 1 : -1);
+          break;
+        case 'KeyG': {
+          event.preventDefault();
+          if (event.repeat) break;
+          const list = visibleRef.current;
+          if (event.shiftKey) goTo(list.at(-1)?.full_name ?? null, true);
+          else if (lastG.current !== null && event.timeStamp - lastG.current < 600) {
+            lastG.current = null;
+            goTo(list[0]?.full_name ?? null, true);
+          } else lastG.current = event.timeStamp;
+          break;
+        }
+        case 'KeyI':
+        case 'KeyT':
+          event.preventDefault();
+          currentSlide?.querySelector<HTMLElement>(code === 'KeyI' ? '[data-description]' : '[data-tags]')?.focus();
+          break;
+        case 'KeyO':
+        case 'KeyW':
+          event.preventDefault();
+          if (!event.repeat) currentSlide?.querySelector<HTMLElement>(code === 'KeyO' ? '[data-github]' : '[data-website]')?.click();
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [getSlide, goTo, moveBy]);
+
+  const counts = useMemo(() => {
+    const result = { todo: 0, done: 0, skipped: 0, all: repos.length };
+    for (const repo of repos) result[repo.status] += 1;
+    return result;
+  }, [repos]);
+  const activeIndex = visible.findIndex((repo) => repo.full_name === active);
+  const busy = loading || operation !== null;
 
   return (
     <div className="app">
       <header className="topbar">
-        <div className="brand">
-          <strong>GitHub Stars</strong>
-          <span>→ Obsidian</span>
-        </div>
-
-        <div className="progress-block">
-          <div className="progress-text">
-            Разобрано <b>{done}</b> из <b>{total}</b>
-            {skipped > 0 && <span className="dim"> · скрыто {skipped}</span>}
+        <div className="topbar-inner">
+          <div className="brand">
+            <span className="brand-icon" aria-hidden="true">✦</span>
+            <div><strong>GitHub Stars Seeker</strong><span>GitHub → Obsidian</span></div>
           </div>
-          <div className="progress-bar">
-            <i style={{ width: `${percent}%` }} />
+          <div className="sync">
+            {data?.fetchedAt && <span className="sync-time">Синхр. {new Date(data.fetchedAt).toLocaleString('ru-RU', {
+              dateStyle: 'short',
+              timeStyle: 'short',
+            })}</span>}
+            <button type="button" className="ghost" onClick={() => void load(Boolean(data))} disabled={busy}>
+              {loading ? 'Загрузка…' : 'Обновить'}
+            </button>
+            <button type="button" className="ghost help-button" aria-label="Горячие клавиши" onClick={() => help.current?.showModal()}>?</button>
           </div>
-        </div>
-
-        <div className="topbar-right">
-          {data?.fetchedAt && (
-            <span className="dim">
-              синхр. {new Date(data.fetchedAt).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })}
-            </span>
-          )}
-          <button className="ghost" onClick={() => void load(true)} disabled={loading}>
-            {loading ? 'Загрузка…' : 'Обновить'}
-          </button>
-        </div>
-      </header>
-
-      {error && <div className="error">{error}</div>}
-
-      <main className="columns">
-        <aside className="sidebar">
-          <div className="filters">
-            {FILTERS.map((f) => (
-              <button
-                key={f.key}
-                className={filter === f.key ? 'tab active' : 'tab'}
-                onClick={() => setFilter(f.key)}
-              >
-                {f.label}
-                <span className="tab-count">{counts[f.key]}</span>
+          <div className="filters" role="group" aria-label="Статус проектов">
+            {FILTERS.map(({ key, label }) => (
+              <button type="button" key={key} className="tab" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+                {label} <span>{counts[key]}</span>
               </button>
             ))}
           </div>
-
           <div className="search-row">
-            <input
-              className="search"
-              value={query}
-              placeholder="Поиск"
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <select value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-              <option value="starred">по дате звезды</option>
-              <option value="name">по имени</option>
-              <option value="stars">по звёздам</option>
+            <div className="search-box">
+              <input ref={search} type="search" aria-label="Поиск проектов" placeholder="Поиск проектов" value={query} onChange={(event) => setQuery(event.target.value)} />
+              <kbd>/</kbd>
+            </div>
+            <select aria-label="Сортировка" value={sort} onChange={(event) => setSort(event.target.value as Sort)}>
+              <option value="starred">По дате звезды</option>
+              <option value="name">По имени</option>
+              <option value="stars">По звёздам</option>
             </select>
           </div>
+        </div>
+        {loadError && <p className="error load-error" role="alert">{loadError}</p>}
+      </header>
 
-          <RepoList repos={visible} selected={selected} onSelect={setSelected} />
-        </aside>
-
-        <section className="content">
-          {loading && !data ? (
-            <div className="placeholder">Загружаю звёзды…</div>
-          ) : current ? (
-            <RepoDetail
-              key={current.full_name}
-              repo={current}
-              vaultTags={tags}
-              vault={data?.vault ?? { name: '', relDir: '' }}
-              busy={busy}
-              onSave={handleSave}
-              onSkip={handleSkip}
-              onDelete={handleDelete}
-            />
-          ) : (
-            <div className="placeholder">
-              {filter === 'todo' ? 'Всё разобрано 🎉' : 'Выбери репозиторий слева'}
-            </div>
-          )}
-        </section>
+      <main className="feed" ref={feed} onScroll={trackScroll} tabIndex={-1} aria-label="Лента проектов">
+        {data && visible.map((repo) => (
+          <RepoCard
+            key={repo.full_name}
+            repo={repo}
+            active={repo.full_name === active}
+            draft={drafts[repo.full_name]}
+            vaultTags={data.tags}
+            vault={data.vault}
+            busy={busy}
+            saving={operation?.type === 'save' && operation.name === repo.full_name}
+            error={errors[repo.full_name]}
+            onFocus={select}
+            onDraft={updateDraft}
+            onSave={save}
+            onSkip={skip}
+            onDelete={deleteNote}
+          />
+        ))}
+        {!visible.length && (
+          <div className="placeholder" role="status">
+            {loading ? 'Загружаю звёзды…' : !data ? 'Не удалось загрузить ленту' :
+              query.trim() ? 'По запросу ничего не найдено' :
+              filter === 'todo' ? 'Очередь разобрана' : 'В этом разделе пока нет проектов'}
+          </div>
+        )}
       </main>
+
+      <footer className="feed-footer">
+        <div className="feed-controls" role="group" aria-label="Навигация по ленте">
+          <button type="button" className="ghost" aria-label="Предыдущий проект" disabled={activeIndex <= 0} onClick={() => moveBy(-1)}>↑ Предыдущий <kbd>k</kbd></button>
+          <span className="position" aria-live="polite">{activeIndex + 1} из {visible.length}</span>
+          <button type="button" className="ghost" aria-label="Следующий проект" disabled={activeIndex >= visible.length - 1} onClick={() => moveBy(1)}>↓ Следующий <kbd>j</kbd></button>
+        </div>
+      </footer>
+
+      <dialog ref={help} className="help-dialog" aria-labelledby="help-title">
+        <div className="help-header">
+          <h2 id="help-title">Горячие клавиши</h2>
+          <form method="dialog"><button className="ghost" aria-label="Закрыть справку">×</button></form>
+        </div>
+        <dl>{SHORTCUTS.map(([key, action]) => (
+          <div key={key}><dt><kbd>{key}</kbd></dt><dd>{action}</dd></div>
+        ))}</dl>
+      </dialog>
     </div>
   );
 }
