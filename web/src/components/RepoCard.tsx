@@ -63,8 +63,8 @@ export const RepoCard = memo(function RepoCard({
 
   const save = (event: React.FormEvent) => {
     event.preventDefault();
-    const description = draft.description.trim();
-    if (busy || !description) return;
+    const { description } = draft;
+    if (busy || !description.trim()) return;
     const pending = normalizeTag(draft.tagQuery);
     const existing = vaultTags.find(({ tag }) => tag.toLowerCase() === pending);
     const tags = pending && !draft.tags.some((tag) => tag.toLowerCase() === pending)

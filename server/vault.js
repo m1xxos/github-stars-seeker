@@ -42,6 +42,13 @@ function asTagList(value) {
   return [];
 }
 
+function readNoteText(parsed) {
+  const body = parsed.content.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+  const legacy = typeof parsed.data.description === 'string' ? parsed.data.description.trim() : '';
+  if (!legacy || body.trim() === legacy) return body;
+  return body.trim() ? `${legacy}\n\n${body}` : legacy;
+}
+
 /**
  * Читает все .md заметки в папке.
  * Возвращает { notes, byLink, tags } — byLink это основной способ понять,
@@ -75,7 +82,7 @@ export async function scanVault() {
       file: entry.name,
       basename: entry.name.replace(/\.md$/, ''),
       link: typeof fm.link === 'string' ? fm.link : '',
-      description: typeof fm.description === 'string' ? fm.description : '',
+      description: readNoteText(parsed),
       about: typeof fm.about === 'string' ? fm.about : '',
       homepage: typeof fm.homepage === 'string' ? fm.homepage : '',
       starred_at: fm.starred_at ? String(fm.starred_at) : '',
@@ -121,9 +128,8 @@ async function resolveFilePath(repo, existingNote) {
 }
 
 /**
- * Создаёт или обновляет заметку. Порядок полей фиксирован: link, description,
- * tags идут первыми — как в уже существующих заметках. Пустые поля не пишутся.
- * Тело файла (всё после frontmatter) сохраняется как есть.
+ * Создаёт или обновляет заметку. link и tags идут первыми,
+ * текст из редактора записывается после frontmatter.
  */
 export async function writeNote(repo, input, existingNote) {
   // existingNote приходит из индекса, который умеет сопоставлять переименованные
@@ -131,19 +137,16 @@ export async function writeNote(repo, input, existingNote) {
   const existing = existingNote ?? (await scanVault()).byLink.get(normalizeLink(repo.html_url));
   const filePath = await resolveFilePath(repo, existing);
 
-  let body = '';
   let previousAdded = '';
   const raw = await fs.readFile(filePath, 'utf8').catch(() => null);
   if (raw !== null) {
     const parsed = matter(raw);
-    body = parsed.content;
     const added = parsed.data?.added;
     previousAdded = added instanceof Date ? dateOnly(added) : String(added || '');
   }
 
   const data = {
     link: repo.html_url,
-    description: input.description ?? '',
     tags: input.tags ?? [],
   };
   const about = (input.about ?? repo.about ?? '').trim();
@@ -155,7 +158,8 @@ export async function writeNote(repo, input, existingNote) {
   data.added = previousAdded || today();
 
   const yaml = YAML.stringify(data, { lineWidth: 0 });
-  const content = `---\n${yaml}---\n${body.replace(/^\n+/, '') ? `\n${body.replace(/^\n+/, '')}` : ''}`;
+  const body = input.description ?? '';
+  const content = `---\n${yaml}---\n\n${body}${body.endsWith('\n') ? '' : '\n'}`;
 
   // uuid в имени: два параллельных сохранения затирали бы общий tmp
   const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;

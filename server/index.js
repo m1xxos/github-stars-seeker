@@ -140,8 +140,8 @@ app.get('/api/tags', async (_req, res) => {
 app.post('/api/notes', async (req, res) => {
   try {
     const { full_name, description, tags, about, homepage } = req.body ?? {};
-    if (!description || !String(description).trim()) {
-      return res.status(400).json({ error: 'description обязателен' });
+    if (typeof description !== 'string' || !description.trim()) {
+      return res.status(400).json({ error: 'Текст заметки обязателен' });
     }
 
     const state = await readState();
@@ -152,7 +152,7 @@ app.post('/api/notes', async (req, res) => {
     const written = await writeNote(
       repo,
       {
-        description: String(description).trim(),
+        description,
         tags: Array.isArray(tags) ? tags : [],
         about,
         homepage,
