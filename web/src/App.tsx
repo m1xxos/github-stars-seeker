@@ -53,6 +53,7 @@ export default function App() {
   const search = useRef<HTMLInputElement>(null);
   const help = useRef<HTMLDialogElement>(null);
   const activeName = useRef<string | null>(null);
+  const scrollTarget = useRef<number | null>(null);
   const lock = useRef(false);
   const visibleRef = useRef<Repo[]>(EMPTY_REPOS);
   const pendingMove = useRef<{ name: string | null; focus: boolean } | null>(null);
@@ -97,10 +98,11 @@ export default function App() {
     return feed.current?.querySelector<HTMLElement>(`[data-repo="${CSS.escape(name)}"]`) ?? null;
   }, []);
 
-  const goTo = useCallback((name: string | null, focus: boolean) => {
+  const goTo = useCallback((name: string | null, focus: boolean, animate = false) => {
     const container = feed.current;
     const slide = getSlide(name);
     select(slide ? name : null);
+    scrollTarget.current = null;
     if (!container) return;
     if (!slide) {
       container.scrollTop = 0;
@@ -108,7 +110,13 @@ export default function App() {
       return;
     }
     const offset = slide.getBoundingClientRect().top - container.getBoundingClientRect().top;
-    container.scrollTop += offset;
+    const top = container.scrollTop + offset;
+    if (animate && Math.abs(offset) > 1 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      scrollTarget.current = top;
+      container.scrollTo({ top, behavior: 'smooth' });
+    } else {
+      container.scrollTop = top;
+    }
     if (focus) slide.querySelector<HTMLElement>('.repo-card')?.focus({ preventScroll: true });
   }, [getSlide, select]);
 
@@ -127,20 +135,35 @@ export default function App() {
     }
   }, [visible, filter, sort, query, goTo]);
 
-  const trackScroll = () => {
+  const trackScroll = useCallback(() => {
     const container = feed.current;
-    if (!container || !visible.length) return;
+    const list = visibleRef.current;
+    if (!container || !list.length) return;
+    // Быстрые j/k отсчитываются от цели прокрутки, пока карточки проезжают мимо.
+    if (scrollTarget.current !== null && Math.abs(container.scrollTop - scrollTarget.current) > 1) return;
+    scrollTarget.current = null;
     const bounds = container.getBoundingClientRect();
     const middle = bounds.top + bounds.height / 2;
     let low = 0;
-    let high = visible.length - 1;
+    let high = list.length - 1;
     while (low < high) {
       const index = Math.floor((low + high) / 2);
       if (container.children[index].getBoundingClientRect().bottom <= middle) low = index + 1;
       else high = index;
     }
-    select(visible[low].full_name);
-  };
+    select(list[low].full_name);
+  }, [select]);
+
+  const releaseScrollTarget = useCallback(() => {
+    scrollTarget.current = null;
+    trackScroll();
+  }, [trackScroll]);
+
+  useEffect(() => {
+    const container = feed.current;
+    container?.addEventListener('scrollend', releaseScrollTarget);
+    return () => container?.removeEventListener('scrollend', releaseScrollTarget);
+  }, [releaseScrollTarget]);
 
   const updateDraft = useCallback((name: string, value: Draft) => {
     setDrafts((previous) => ({ ...previous, [name]: value }));
@@ -218,7 +241,7 @@ export default function App() {
     const list = visibleRef.current;
     const current = list.findIndex((repo) => repo.full_name === activeName.current);
     const index = Math.max(0, Math.min(list.length - 1, current + delta));
-    goTo(list[index]?.full_name ?? null, true);
+    if (list[index] && index !== current) goTo(list[index].full_name, true, true);
   }, [goTo]);
 
   useEffect(() => {
@@ -276,6 +299,7 @@ export default function App() {
         case 'KeyI':
         case 'KeyT':
           event.preventDefault();
+          if (scrollTarget.current !== null) goTo(activeName.current, false);
           currentSlide?.querySelector<HTMLElement>(code === 'KeyI' ? '[data-description]' : '[data-tags]')?.focus();
           break;
         case 'KeyO':
@@ -338,7 +362,15 @@ export default function App() {
         {loadError && <p className="error load-error" role="alert">{loadError}</p>}
       </header>
 
-      <main className="feed" ref={feed} onScroll={trackScroll} tabIndex={-1} aria-label="Лента проектов">
+      <main
+        className="feed"
+        ref={feed}
+        onScroll={trackScroll}
+        onWheel={releaseScrollTarget}
+        onPointerDown={releaseScrollTarget}
+        tabIndex={-1}
+        aria-label="Лента проектов"
+      >
         {data && visible.map((repo) => (
           <RepoCard
             key={repo.full_name}
